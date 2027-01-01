@@ -13,6 +13,7 @@
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
 #include <aidl/android/hardware/camera/device/ShutterMsg.h>
 #include <aidlcommonsupport/NativeHandle.h>
+#include <poll.h>
 #include <cutils/properties.h>
 #include <cutils/trace.h>
 
@@ -358,8 +359,11 @@ Status CameraDeviceSession::importRequestImpl(const CaptureRequest& request,
 
     // All buffers are imported. Now validate output buffer acquire fences
     for (size_t i = 0; i < numOutputBufs; i++) {
-        if (!sHandleImporter.importFence(
-                    ::android::makeFromAidl(request.outputBuffers[i].acquireFence), allFences[i])) {
+        native_handle_t* fenceHandle =
+                ::android::makeFromAidl(request.outputBuffers[i].acquireFence);
+        bool ok = sHandleImporter.importFence(fenceHandle, allFences[i]);
+        native_handle_delete(fenceHandle);
+        if (!ok) {
             ALOGE("%s: output buffer %zu acquire fence is invalid", __FUNCTION__, i);
             cleanupInflightFences(allFences, i);
             return Status::INTERNAL_ERROR;
@@ -368,8 +372,10 @@ Status CameraDeviceSession::importRequestImpl(const CaptureRequest& request,
 
     // Validate input buffer acquire fences
     if (hasInputBuf) {
-        if (!sHandleImporter.importFence(::android::makeFromAidl(request.inputBuffer.acquireFence),
-                                         allFences[numOutputBufs])) {
+        native_handle_t* fenceHandle = ::android::makeFromAidl(request.inputBuffer.acquireFence);
+        bool ok = sHandleImporter.importFence(fenceHandle, allFences[numOutputBufs]);
+        native_handle_delete(fenceHandle);
+        if (!ok) {
             ALOGE("%s: input buffer acquire fence is invalid", __FUNCTION__);
             cleanupInflightFences(allFences, numOutputBufs);
             return Status::INTERNAL_ERROR;
@@ -489,19 +495,9 @@ void CameraDeviceSession::ResultBatcher::sendBatchShutterCbsLocked(
 
 void CameraDeviceSession::ResultBatcher::freeReleaseFences(std::vector<CaptureResult>& results) {
     for (auto& result : results) {
-        if (::android::makeFromAidl(result.inputBuffer.releaseFence) != nullptr) {
-            native_handle_t* handle = const_cast<native_handle_t*>(
-                    ::android::makeFromAidl(result.inputBuffer.releaseFence));
-            native_handle_close(handle);
-            native_handle_delete(handle);
-        }
+        result.inputBuffer.releaseFence.fds.clear();
         for (auto& buf : result.outputBuffers) {
-            if (::android::makeFromAidl(buf.releaseFence) != nullptr) {
-                native_handle_t* handle =
-                        const_cast<native_handle_t*>(::android::makeFromAidl(buf.releaseFence));
-                native_handle_close(handle);
-                native_handle_delete(handle);
-            }
+            buf.releaseFence.fds.clear();
         }
     }
     return;
@@ -1215,6 +1211,20 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         return status;
     }
 
+    // Wait on and close incoming acquire fences here so libexynoscamera3
+    // does not leak dup'd sync_file fds.
+    for (size_t i = 0; i < numBufs; i++) {
+        if (allFences[i] >= 0) {
+            struct pollfd pfd = {.fd = allFences[i], .events = POLLIN};
+            int rc;
+            do {
+                rc = ::poll(&pfd, 1, 100);
+            } while (rc < 0 && errno == EINTR);
+            ::close(allFences[i]);
+            allFences[i] = -1;
+        }
+    }
+
     std::vector<camera3_stream_buffer_t> outHalBufs;
     outHalBufs.resize(numOutputBufs);
     bool aeCancelTriggerNeeded = false;
@@ -1502,6 +1512,7 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
             native_handle_t* handle = native_handle_create(/*numFds*/ 1, /*numInts*/ 0);
             handle->data[0] = hal_result->input_buffer->release_fence;
             result.inputBuffer.releaseFence = makeToAidlIfNotNull(handle);
+            native_handle_delete(handle);
         } else {
             result.inputBuffer.releaseFence = makeToAidlIfNotNull(nullptr);
         }
@@ -1527,6 +1538,7 @@ status_t CameraDeviceSession::constructCaptureResult(CaptureResult& result,
             native_handle_t* handle = native_handle_create(/*numFds*/ 1, /*numInts*/ 0);
             handle->data[0] = hal_result->output_buffers[i].release_fence;
             result.outputBuffers[i].releaseFence = makeToAidlIfNotNull(handle);
+            native_handle_delete(handle);
         } else {
             result.outputBuffers[i].releaseFence = makeToAidlIfNotNull(nullptr);
         }
